@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 /// 電源制御エラー
@@ -44,6 +44,11 @@ pub struct PowerSupply {
     pub device_id: String,
 }
 
+/// QUEStionable コンディションレジスタのビット割り当て。
+/// OVP がトリップすると bit0、OCP がトリップすると bit1 が立つ。
+const QUES_BIT_OV: u32 = 1 << 0;
+const QUES_BIT_OC: u32 = 1 << 1;
+
 impl PowerSupply {
     /// 新しい電源接続を作成
     ///
@@ -53,8 +58,56 @@ impl PowerSupply {
     /// * `port` - ポート番号
     ///
     pub fn new(id: &str, host: &str, port: u16) -> Result<Self, PowerSupplyError> {
-        let mut stream = TcpStream::connect((host, port))
-            .map_err(PowerSupplyError::ConnectionError)?;
+        Self::with_connect_timeout(id, host, port, Duration::from_secs(3))
+    }
+
+    /// 接続タイムアウトを指定して接続する。
+    ///
+    /// `TcpStream::connect` には接続タイムアウトが無く、電源の電源断や
+    /// LAN 抜けの際に OS 既定（環境によっては 75 秒以上）まで戻らない。
+    /// 呼び出し元が単一スレッドのループだと、その間ずっと固まってしまうため、
+    /// アドレスを解決したうえで `connect_timeout` を使う。
+    pub fn with_connect_timeout(
+        id: &str,
+        host: &str,
+        port: u16,
+        connect_timeout: Duration,
+    ) -> Result<Self, PowerSupplyError> {
+        // 解決したアドレスを順に試す。ホスト名が IPv6/IPv4 の両方に
+        // 解決される場合（"localhost" など）、最初の1つだけを試すと
+        // 相手が片方でしか待ち受けていないときに接続できない。
+        let addrs: Vec<_> = (host, port)
+            .to_socket_addrs()
+            .map_err(PowerSupplyError::ConnectionError)?
+            .collect();
+        if addrs.is_empty() {
+            // 名前解決の失敗も「繋がらない」の一種。Other にすると
+            // 呼び出し側が ConnectionError だけを見て接続失敗を判定したときに
+            // 取りこぼすため、種別を揃えておく。
+            return Err(PowerSupplyError::ConnectionError(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("アドレスを解決できません: {}:{}", host, port),
+            )));
+        }
+        let mut last_err = None;
+        let mut stream = None;
+        for addr in &addrs {
+            match TcpStream::connect_timeout(addr, connect_timeout) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut stream = match stream {
+            Some(s) => s,
+            None => {
+                return Err(PowerSupplyError::ConnectionError(last_err.unwrap_or_else(
+                    || std::io::Error::new(std::io::ErrorKind::Other, "接続できません"),
+                )))
+            }
+        };
 
         // タイムアウト設定
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -62,11 +115,7 @@ impl PowerSupply {
 
         // デバイスIDを取得
         stream.write_all(b"*IDN?\r\n")?;
-        let mut buffer = [0u8; 256];
-        let n = stream.read(&mut buffer)?;
-        let device_id = String::from_utf8_lossy(&buffer[0..n])
-            .trim()
-            .to_string();
+        let device_id = Self::read_line(&mut stream)?.trim().to_string();
 
         Ok(PowerSupply {
             id: id.to_string(),
@@ -75,14 +124,47 @@ impl PowerSupply {
         })
     }
 
+    /// 応答を改行まで読み切る。
+    ///
+    /// 1回の `read` で済ませると、TCP がパケットを分割した際に
+    /// 応答の途中までを1つの返事とみなしてしまう。
+    /// たとえば `11.9987\r\n` が `11.99` と `87\r\n` に割れると、
+    /// 前半がもっともらしい測定値として記録され、残りが次の問い合わせの
+    /// 答えとして読まれて以後ずっと1つずれる。エラーにならないので
+    /// 気づけない。必ず行末まで読む。
+    fn read_line(stream: &mut TcpStream) -> Result<String, PowerSupplyError> {
+        let mut out = Vec::with_capacity(64);
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stream.read(&mut byte)?;
+            if n == 0 {
+                return Err(PowerSupplyError::CommunicationError(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "応答の途中で接続が閉じられました",
+                )));
+            }
+            if byte[0] == b'\n' {
+                break;
+            }
+            out.push(byte[0]);
+            // 想定外に長い応答で無限に読み続けないための保険
+            if out.len() > 4096 {
+                return Err(PowerSupplyError::ParseError(
+                    "応答が長すぎます（改行が見つかりません）".to_string(),
+                ));
+            }
+        }
+        // 厳密にUTF-8として解釈すると、ベンダ独自の文字が混じる *IDN? 応答で
+        // 接続そのものが失敗する。値のパースは呼び出し側で行うので、
+        // ここでは読めた分をそのまま返す。
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
     /// クエリを送信してf64を返す共通ヘルパー
     fn query_f64(&mut self, cmd: &[u8]) -> Result<f64, PowerSupplyError> {
         self.stream.write_all(cmd)?;
-        let mut buffer = [0u8; 100];
-        let n = self.stream.read(&mut buffer)?;
-        let s = std::str::from_utf8(&buffer[0..n])
-            .map_err(|e| PowerSupplyError::ParseError(e.to_string()))?
-            .trim();
+        let line = Self::read_line(&mut self.stream)?;
+        let s = line.trim();
         s.parse::<f64>()
             .map_err(|e| PowerSupplyError::ParseError(format!("Failed to parse '{}': {}", s, e)))
     }
@@ -159,25 +241,44 @@ impl PowerSupply {
 
     /// OVP（過電圧保護）がトリップしているか確認（true: トリップ中）
     pub fn is_ov_tripped(&mut self) -> Result<bool, PowerSupplyError> {
-        let v = self.query_f64(b"VOLT:PROT:TRIP?\r\n")?;
-        Ok(v != 0.0)
+        Ok(self.questionable_condition()? & QUES_BIT_OV != 0)
     }
 
     /// OCP（過電流保護）がトリップしているか確認（true: トリップ中）
     pub fn is_oc_tripped(&mut self) -> Result<bool, PowerSupplyError> {
-        let v = self.query_f64(b"CURR:PROT:TRIP?\r\n")?;
-        Ok(v != 0.0)
+        Ok(self.questionable_condition()? & QUES_BIT_OC != 0)
+    }
+
+    /// 保護の状態をまとめて読む（QUEStionable コンディションレジスタ）。
+    ///
+    /// PMX35-3A は `VOLT:PROT:TRIP?` / `CURR:PROT:TRIP?` に応答しない
+    /// （`SYST:ERR?` が `-113,"Undefined header"` を返す）。実機で確認済み。
+    /// 送っても返事が来ないため読み取りタイムアウトまで待たされ、
+    /// 定期測定がまるごと締切に間に合わなくなる。
+    /// このレジスタなら1回の問い合わせで OV と OC の両方が分かる。
+    pub fn questionable_condition(&mut self) -> Result<u32, PowerSupplyError> {
+        let v = self.query_f64(b"STAT:QUES:COND?\r\n")?;
+        Ok(v as u32)
     }
 
     /// OVP（過電圧保護）トリップ状態をクリア
+    ///
+    /// PMX には OVP と OCP を個別に解除するコマンドが無く、
+    /// `OUTP:PROT:CLE` でまとめて解除する。
     pub fn clear_ov(&mut self) -> Result<(), PowerSupplyError> {
-        self.stream.write_all(b"VOLT:PROT:CLE\r\n")?;
-        Ok(())
+        self.clear_protection()
     }
 
     /// OCP（過電流保護）トリップ状態をクリア
+    ///
+    /// 実体は [`clear_protection`] と同じ。
     pub fn clear_oc(&mut self) -> Result<(), PowerSupplyError> {
-        self.stream.write_all(b"CURR:PROT:CLE\r\n")?;
+        self.clear_protection()
+    }
+
+    /// 保護のトリップ状態を解除する（OVP・OCP まとめて）
+    pub fn clear_protection(&mut self) -> Result<(), PowerSupplyError> {
+        self.stream.write_all(b"OUTP:PROT:CLE\r\n")?;
         Ok(())
     }
 
@@ -202,20 +303,38 @@ impl PowerSupply {
 mod tests {
     use super::*;
 
-    /// テスト対象の電源設定（環境に合わせて変更）
-    const TEST_HOST: &str = "169.254.9.175";
+    /// 実機テストの接続先。環境変数で指定する。
+    ///
+    ///     KIKUSUI_TEST_HOST=169.254.9.175 cargo test
+    ///
+    /// 指定が無ければ実機テストは**素通りする**。
+    /// アドレスを直接書いておくと、電源が繋がっていない場所で
+    /// `cargo test` が必ず落ち、他の試験の成否が見えなくなる。
+    /// AutoIP ではアドレスが変わるので、書き換え忘れも起きる。
     const TEST_PORT: u16 = 5025;
     const TEST_ID: &str = "PSU1";
 
-    fn connect() -> PowerSupply {
-        PowerSupply::new(TEST_ID, TEST_HOST, TEST_PORT)
-            .expect("電源への接続に失敗しました。ホスト・ポートを確認してください。")
+    fn test_host() -> Option<String> {
+        std::env::var("KIKUSUI_TEST_HOST").ok().filter(|s| !s.is_empty())
+    }
+
+    /// 実機が指定されていなければ None を返す。呼び出し側はそこで終える。
+    fn connect_or_skip() -> Option<PowerSupply> {
+        let host = test_host()?;
+        let port = std::env::var("KIKUSUI_TEST_PORT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(TEST_PORT);
+        Some(
+            PowerSupply::new(TEST_ID, &host, port)
+                .expect("電源への接続に失敗しました。ホスト・ポートを確認してください。"),
+        )
     }
 
     // --- 実機テスト ---
     #[test]
     fn test_hw_connection_and_device_id() {
-        let psu = connect();
+        let Some(psu) = connect_or_skip() else { return };
         assert_eq!(psu.get_id(), TEST_ID);
         // デバイスIDが空でないことを確認
         assert!(!psu.get_device_id().is_empty());
@@ -224,7 +343,7 @@ mod tests {
 
     #[test]
     fn test_hw_output_on_off() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         psu.output_on().expect("output_on failed");
         std::thread::sleep(std::time::Duration::from_millis(5000));
         psu.output_off().expect("output_off failed");
@@ -232,7 +351,7 @@ mod tests {
 
     #[test]
     fn test_hw_get_output_state() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
 
         psu.output_on().expect("output_on failed");
         std::thread::sleep(std::time::Duration::from_millis(2000));
@@ -249,21 +368,21 @@ mod tests {
 
     #[test]
     fn test_hw_measure_voltage() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         let v = psu.measure_voltage().expect("measure_voltage failed");
         println!("電圧: {} V", v);
     }
 
     #[test]
     fn test_hw_measure_current() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         let a = psu.measure_current().expect("measure_current failed");
         println!("電流: {} A", a);
     }
 
     #[test]
     fn test_hw_set_voltage() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         let set_voltage = 2.0;
         psu.set_voltage(set_voltage).expect("set_voltage failed");
         let v = psu.get_set_voltage().expect("get_set_voltage failed");
@@ -273,7 +392,7 @@ mod tests {
 
     #[test]
     fn test_hw_set_current() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         let set_current = 0.5;
         psu.set_current(set_current).expect("set_current failed");
         let a = psu.get_set_current().expect("get_set_current failed");
@@ -284,7 +403,7 @@ mod tests {
     #[test]
     fn test_hw_set_ov() {
         let set_ov = 10.0;
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         psu.set_ov(set_ov).expect("set_ov failed");
         let v = psu.get_ov().expect("get_ov failed");
         println!("OVP設定値: {} V", v);
@@ -294,7 +413,7 @@ mod tests {
     #[test]
     fn test_hw_set_oc() {
         let set_oc = 3.0;
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         psu.set_oc(set_oc).expect("set_oc failed");
         let a = psu.get_oc().expect("get_oc failed");
         println!("OCP設定値: {} A", a);
@@ -303,21 +422,21 @@ mod tests {
 
     #[test]
     fn test_hw_is_ov_tripped() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         let tripped = psu.is_ov_tripped().expect("is_ov_tripped failed");
         println!("OVPトリップ状態: {}", tripped);
     }
 
     #[test]
     fn test_hw_is_oc_tripped() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         let tripped = psu.is_oc_tripped().expect("is_oc_tripped failed");
         println!("OCPトリップ状態: {}", tripped);
     }
 
     #[test]
     fn test_hw_clear_ov() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         psu.clear_ov().expect("clear_ov failed");
         let tripped = psu.is_ov_tripped().expect("is_ov_tripped failed");
         println!("OVPクリア後トリップ状態: {}", tripped);
@@ -326,7 +445,7 @@ mod tests {
 
     #[test]
     fn test_hw_clear_oc() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         psu.clear_oc().expect("clear_oc failed");
         let tripped = psu.is_oc_tripped().expect("is_oc_tripped failed");
         println!("OCPクリア後トリップ状態: {}", tripped);
