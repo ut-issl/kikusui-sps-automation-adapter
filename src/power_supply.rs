@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 /// 電源制御エラー
@@ -53,8 +53,53 @@ impl PowerSupply {
     /// * `port` - ポート番号
     ///
     pub fn new(id: &str, host: &str, port: u16) -> Result<Self, PowerSupplyError> {
-        let mut stream = TcpStream::connect((host, port))
-            .map_err(PowerSupplyError::ConnectionError)?;
+        Self::with_connect_timeout(id, host, port, Duration::from_secs(3))
+    }
+
+    /// 接続タイムアウトを指定して接続する。
+    ///
+    /// `TcpStream::connect` には接続タイムアウトが無く、電源の電源断や
+    /// LAN 抜けの際に OS 既定（環境によっては 75 秒以上）まで戻らない。
+    /// 呼び出し元が単一スレッドのループだと、その間ずっと固まってしまうため、
+    /// アドレスを解決したうえで `connect_timeout` を使う。
+    pub fn with_connect_timeout(
+        id: &str,
+        host: &str,
+        port: u16,
+        connect_timeout: Duration,
+    ) -> Result<Self, PowerSupplyError> {
+        // 解決したアドレスを順に試す。ホスト名が IPv6/IPv4 の両方に
+        // 解決される場合（"localhost" など）、最初の1つだけを試すと
+        // 相手が片方でしか待ち受けていないときに接続できない。
+        let addrs: Vec<_> = (host, port)
+            .to_socket_addrs()
+            .map_err(PowerSupplyError::ConnectionError)?
+            .collect();
+        if addrs.is_empty() {
+            return Err(PowerSupplyError::Other(format!(
+                "アドレスを解決できません: {}:{}",
+                host, port
+            )));
+        }
+        let mut last_err = None;
+        let mut stream = None;
+        for addr in &addrs {
+            match TcpStream::connect_timeout(addr, connect_timeout) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut stream = match stream {
+            Some(s) => s,
+            None => {
+                return Err(PowerSupplyError::ConnectionError(last_err.unwrap_or_else(
+                    || std::io::Error::new(std::io::ErrorKind::Other, "接続できません"),
+                )))
+            }
+        };
 
         // タイムアウト設定
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -62,11 +107,7 @@ impl PowerSupply {
 
         // デバイスIDを取得
         stream.write_all(b"*IDN?\r\n")?;
-        let mut buffer = [0u8; 256];
-        let n = stream.read(&mut buffer)?;
-        let device_id = String::from_utf8_lossy(&buffer[0..n])
-            .trim()
-            .to_string();
+        let device_id = Self::read_line(&mut stream)?.trim().to_string();
 
         Ok(PowerSupply {
             id: id.to_string(),
@@ -75,14 +116,44 @@ impl PowerSupply {
         })
     }
 
+    /// 応答を改行まで読み切る。
+    ///
+    /// 1回の `read` で済ませると、TCP がパケットを分割した際に
+    /// 応答の途中までを1つの返事とみなしてしまう。
+    /// たとえば `11.9987\r\n` が `11.99` と `87\r\n` に割れると、
+    /// 前半がもっともらしい測定値として記録され、残りが次の問い合わせの
+    /// 答えとして読まれて以後ずっと1つずれる。エラーにならないので
+    /// 気づけない。必ず行末まで読む。
+    fn read_line(stream: &mut TcpStream) -> Result<String, PowerSupplyError> {
+        let mut out = Vec::with_capacity(64);
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stream.read(&mut byte)?;
+            if n == 0 {
+                return Err(PowerSupplyError::CommunicationError(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "応答の途中で接続が閉じられました",
+                )));
+            }
+            if byte[0] == b'\n' {
+                break;
+            }
+            out.push(byte[0]);
+            // 想定外に長い応答で無限に読み続けないための保険
+            if out.len() > 4096 {
+                return Err(PowerSupplyError::ParseError(
+                    "応答が長すぎます（改行が見つかりません）".to_string(),
+                ));
+            }
+        }
+        String::from_utf8(out).map_err(|e| PowerSupplyError::ParseError(e.to_string()))
+    }
+
     /// クエリを送信してf64を返す共通ヘルパー
     fn query_f64(&mut self, cmd: &[u8]) -> Result<f64, PowerSupplyError> {
         self.stream.write_all(cmd)?;
-        let mut buffer = [0u8; 100];
-        let n = self.stream.read(&mut buffer)?;
-        let s = std::str::from_utf8(&buffer[0..n])
-            .map_err(|e| PowerSupplyError::ParseError(e.to_string()))?
-            .trim();
+        let line = Self::read_line(&mut self.stream)?;
+        let s = line.trim();
         s.parse::<f64>()
             .map_err(|e| PowerSupplyError::ParseError(format!("Failed to parse '{}': {}", s, e)))
     }
