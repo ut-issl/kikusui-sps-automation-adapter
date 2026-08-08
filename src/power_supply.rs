@@ -303,20 +303,38 @@ impl PowerSupply {
 mod tests {
     use super::*;
 
-    /// テスト対象の電源設定（環境に合わせて変更）
-    const TEST_HOST: &str = "169.254.9.175";
+    /// 実機テストの接続先。環境変数で指定する。
+    ///
+    ///     KIKUSUI_TEST_HOST=169.254.9.175 cargo test
+    ///
+    /// 指定が無ければ実機テストは**素通りする**。
+    /// アドレスを直接書いておくと、電源が繋がっていない場所で
+    /// `cargo test` が必ず落ち、他の試験の成否が見えなくなる。
+    /// AutoIP ではアドレスが変わるので、書き換え忘れも起きる。
     const TEST_PORT: u16 = 5025;
     const TEST_ID: &str = "PSU1";
 
-    fn connect() -> PowerSupply {
-        PowerSupply::new(TEST_ID, TEST_HOST, TEST_PORT)
-            .expect("電源への接続に失敗しました。ホスト・ポートを確認してください。")
+    fn test_host() -> Option<String> {
+        std::env::var("KIKUSUI_TEST_HOST").ok().filter(|s| !s.is_empty())
+    }
+
+    /// 実機が指定されていなければ None を返す。呼び出し側はそこで終える。
+    fn connect_or_skip() -> Option<PowerSupply> {
+        let host = test_host()?;
+        let port = std::env::var("KIKUSUI_TEST_PORT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(TEST_PORT);
+        Some(
+            PowerSupply::new(TEST_ID, &host, port)
+                .expect("電源への接続に失敗しました。ホスト・ポートを確認してください。"),
+        )
     }
 
     // --- 実機テスト ---
     #[test]
     fn test_hw_connection_and_device_id() {
-        let psu = connect();
+        let Some(psu) = connect_or_skip() else { return };
         assert_eq!(psu.get_id(), TEST_ID);
         // デバイスIDが空でないことを確認
         assert!(!psu.get_device_id().is_empty());
@@ -325,7 +343,7 @@ mod tests {
 
     #[test]
     fn test_hw_output_on_off() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         psu.output_on().expect("output_on failed");
         std::thread::sleep(std::time::Duration::from_millis(5000));
         psu.output_off().expect("output_off failed");
@@ -333,7 +351,7 @@ mod tests {
 
     #[test]
     fn test_hw_get_output_state() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
 
         psu.output_on().expect("output_on failed");
         std::thread::sleep(std::time::Duration::from_millis(2000));
@@ -350,21 +368,21 @@ mod tests {
 
     #[test]
     fn test_hw_measure_voltage() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         let v = psu.measure_voltage().expect("measure_voltage failed");
         println!("電圧: {} V", v);
     }
 
     #[test]
     fn test_hw_measure_current() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         let a = psu.measure_current().expect("measure_current failed");
         println!("電流: {} A", a);
     }
 
     #[test]
     fn test_hw_set_voltage() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         let set_voltage = 2.0;
         psu.set_voltage(set_voltage).expect("set_voltage failed");
         let v = psu.get_set_voltage().expect("get_set_voltage failed");
@@ -374,7 +392,7 @@ mod tests {
 
     #[test]
     fn test_hw_set_current() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         let set_current = 0.5;
         psu.set_current(set_current).expect("set_current failed");
         let a = psu.get_set_current().expect("get_set_current failed");
@@ -385,7 +403,7 @@ mod tests {
     #[test]
     fn test_hw_set_ov() {
         let set_ov = 10.0;
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         psu.set_ov(set_ov).expect("set_ov failed");
         let v = psu.get_ov().expect("get_ov failed");
         println!("OVP設定値: {} V", v);
@@ -395,7 +413,7 @@ mod tests {
     #[test]
     fn test_hw_set_oc() {
         let set_oc = 3.0;
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         psu.set_oc(set_oc).expect("set_oc failed");
         let a = psu.get_oc().expect("get_oc failed");
         println!("OCP設定値: {} A", a);
@@ -404,21 +422,21 @@ mod tests {
 
     #[test]
     fn test_hw_is_ov_tripped() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         let tripped = psu.is_ov_tripped().expect("is_ov_tripped failed");
         println!("OVPトリップ状態: {}", tripped);
     }
 
     #[test]
     fn test_hw_is_oc_tripped() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         let tripped = psu.is_oc_tripped().expect("is_oc_tripped failed");
         println!("OCPトリップ状態: {}", tripped);
     }
 
     #[test]
     fn test_hw_clear_ov() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         psu.clear_ov().expect("clear_ov failed");
         let tripped = psu.is_ov_tripped().expect("is_ov_tripped failed");
         println!("OVPクリア後トリップ状態: {}", tripped);
@@ -427,7 +445,7 @@ mod tests {
 
     #[test]
     fn test_hw_clear_oc() {
-        let mut psu = connect();
+        let Some(mut psu) = connect_or_skip() else { return };
         psu.clear_oc().expect("clear_oc failed");
         let tripped = psu.is_oc_tripped().expect("is_oc_tripped failed");
         println!("OCPクリア後トリップ状態: {}", tripped);
