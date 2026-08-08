@@ -44,6 +44,11 @@ pub struct PowerSupply {
     pub device_id: String,
 }
 
+/// QUEStionable コンディションレジスタのビット割り当て。
+/// OVP がトリップすると bit0、OCP がトリップすると bit1 が立つ。
+const QUES_BIT_OV: u32 = 1 << 0;
+const QUES_BIT_OC: u32 = 1 << 1;
+
 impl PowerSupply {
     /// 新しい電源接続を作成
     ///
@@ -236,25 +241,44 @@ impl PowerSupply {
 
     /// OVP（過電圧保護）がトリップしているか確認（true: トリップ中）
     pub fn is_ov_tripped(&mut self) -> Result<bool, PowerSupplyError> {
-        let v = self.query_f64(b"VOLT:PROT:TRIP?\r\n")?;
-        Ok(v != 0.0)
+        Ok(self.questionable_condition()? & QUES_BIT_OV != 0)
     }
 
     /// OCP（過電流保護）がトリップしているか確認（true: トリップ中）
     pub fn is_oc_tripped(&mut self) -> Result<bool, PowerSupplyError> {
-        let v = self.query_f64(b"CURR:PROT:TRIP?\r\n")?;
-        Ok(v != 0.0)
+        Ok(self.questionable_condition()? & QUES_BIT_OC != 0)
+    }
+
+    /// 保護の状態をまとめて読む（QUEStionable コンディションレジスタ）。
+    ///
+    /// PMX35-3A は `VOLT:PROT:TRIP?` / `CURR:PROT:TRIP?` に応答しない
+    /// （`SYST:ERR?` が `-113,"Undefined header"` を返す）。実機で確認済み。
+    /// 送っても返事が来ないため読み取りタイムアウトまで待たされ、
+    /// 定期測定がまるごと締切に間に合わなくなる。
+    /// このレジスタなら1回の問い合わせで OV と OC の両方が分かる。
+    pub fn questionable_condition(&mut self) -> Result<u32, PowerSupplyError> {
+        let v = self.query_f64(b"STAT:QUES:COND?\r\n")?;
+        Ok(v as u32)
     }
 
     /// OVP（過電圧保護）トリップ状態をクリア
+    ///
+    /// PMX には OVP と OCP を個別に解除するコマンドが無く、
+    /// `OUTP:PROT:CLE` でまとめて解除する。
     pub fn clear_ov(&mut self) -> Result<(), PowerSupplyError> {
-        self.stream.write_all(b"VOLT:PROT:CLE\r\n")?;
-        Ok(())
+        self.clear_protection()
     }
 
     /// OCP（過電流保護）トリップ状態をクリア
+    ///
+    /// 実体は [`clear_protection`] と同じ。
     pub fn clear_oc(&mut self) -> Result<(), PowerSupplyError> {
-        self.stream.write_all(b"CURR:PROT:CLE\r\n")?;
+        self.clear_protection()
+    }
+
+    /// 保護のトリップ状態を解除する（OVP・OCP まとめて）
+    pub fn clear_protection(&mut self) -> Result<(), PowerSupplyError> {
+        self.stream.write_all(b"OUTP:PROT:CLE\r\n")?;
         Ok(())
     }
 
