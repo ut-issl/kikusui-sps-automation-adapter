@@ -76,9 +76,12 @@ impl PowerSupply {
             .map_err(PowerSupplyError::ConnectionError)?
             .collect();
         if addrs.is_empty() {
-            return Err(PowerSupplyError::Other(format!(
-                "アドレスを解決できません: {}:{}",
-                host, port
+            // 名前解決の失敗も「繋がらない」の一種。Other にすると
+            // 呼び出し側が ConnectionError だけを見て接続失敗を判定したときに
+            // 取りこぼすため、種別を揃えておく。
+            return Err(PowerSupplyError::ConnectionError(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("アドレスを解決できません: {}:{}", host, port),
             )));
         }
         let mut last_err = None;
@@ -146,7 +149,10 @@ impl PowerSupply {
                 ));
             }
         }
-        String::from_utf8(out).map_err(|e| PowerSupplyError::ParseError(e.to_string()))
+        // 厳密にUTF-8として解釈すると、ベンダ独自の文字が混じる *IDN? 応答で
+        // 接続そのものが失敗する。値のパースは呼び出し側で行うので、
+        // ここでは読めた分をそのまま返す。
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
     /// クエリを送信してf64を返す共通ヘルパー

@@ -26,13 +26,10 @@ use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 電源に接続（接続時に *IDN? を送信してデバイスIDを取得）
-    // 接続タイムアウトは既定で3秒
-    let mut psu = PowerSupply::new("PSU1", "192.168.1.100", 8462)?;
+    // 接続タイムアウトを1秒に指定する。既定は3秒（PowerSupply::new）
+    let mut psu = PowerSupply::with_connect_timeout(
+        "PSU1", "192.168.1.100", 8462, Duration::from_secs(1))?;
     println!("接続先: {}", psu.get_device_id());
-
-    // タイムアウトを変えたい場合
-    // let mut psu = PowerSupply::with_connect_timeout(
-    //     "PSU1", "192.168.1.100", 8462, Duration::from_secs(1))?;
 
     // 電圧・電流・保護値を設定
     psu.set_voltage(5.0)?;
